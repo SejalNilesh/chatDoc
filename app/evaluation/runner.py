@@ -1,21 +1,18 @@
-"""Run offline RAGAS evaluation against the existing DocMind pipeline.
-
-The evaluator deliberately creates a fresh conversational chain for each row so
-conversation history from one benchmark question cannot leak into another.
-"""
+"""Offline RAGAS evaluation for DocMind using the current collections API."""
 
 from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
+from statistics import mean
 from typing import Any
 
-from datasets import Dataset
-from ragas import evaluate
-from ragas.embeddings import LangchainEmbeddingsWrapper
-from ragas.llms import LangchainLLMWrapper
-from ragas.metrics import answer_relevancy, context_precision, context_recall, faithfulness
+from openai import AsyncOpenAI
+from ragas.embeddings import HuggingFaceEmbeddings
+from ragas.llms import llm_factory
+from ragas.metrics.collections import AnswerRelevancy, ContextPrecision, ContextRecall, Faithfulness
 
 from app.core.config import Settings
 from app.services.embedding_service import EmbeddingService
@@ -23,136 +20,160 @@ from app.services.llm_service import LLMService
 from app.services.retrieval_service import RetrievalService
 
 logger = logging.getLogger(__name__)
-
 REQUIRED_FIELDS = {"file_hash", "question", "reference"}
 
 
 def load_dataset(path: Path) -> list[dict[str, str]]:
-    """Load and validate a JSONL golden dataset.
-
-    Each line must contain file_hash, question, and reference. The reference
-    answer must be written or reviewed by a human; do not use model output as
-    ground truth without human verification.
-    """
-    if not path.exists():
-        raise FileNotFoundError(
-            f"Evaluation dataset not found: {path}. See benchmarks/README.md."
-        )
+    """Load JSONL rows with human-verified reference answers."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Dataset not found: {path}")
 
     rows: list[dict[str, str]] = []
-    with path.open("r", encoding="utf-8") as file:
-        for line_number, raw_line in enumerate(file, start=1):
-            if not raw_line.strip():
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            if not line.strip():
                 continue
             try:
-                row = json.loads(raw_line)
+                item = json.loads(line)
             except json.JSONDecodeError as exc:
-                raise ValueError(
-                    f"Invalid JSON on line {line_number}: {exc.msg}"
-                ) from exc
-
-            missing = REQUIRED_FIELDS - row.keys()
+                raise ValueError(f"Invalid JSON on line {line_number}: {exc.msg}") from exc
+            missing = REQUIRED_FIELDS - item.keys()
             if missing:
-                raise ValueError(
-                    f"Line {line_number} is missing fields: {', '.join(sorted(missing))}"
-                )
-
-            normalized = {key: str(row[key]).strip() for key in REQUIRED_FIELDS}
-            if any(not value for value in normalized.values()):
-                raise ValueError(f"Line {line_number} contains an empty required value.")
-            rows.append(normalized)
+                raise ValueError(f"Line {line_number} missing required fields: {sorted(missing)}")
+            row = {key: str(item[key]).strip() for key in REQUIRED_FIELDS}
+            if any(not value for value in row.values()):
+                raise ValueError(f"Line {line_number} has an empty required field.")
+            rows.append(row)
 
     if not rows:
-        raise ValueError(f"Evaluation dataset is empty: {path}")
+        raise ValueError("The evaluation dataset contains no questions.")
     return rows
 
 
-def build_evaluation_samples(
+def collect_samples(
     rows: list[dict[str, str]], retrieval_service: RetrievalService
 ) -> list[dict[str, Any]]:
-    """Execute one isolated RAG query per row and retain full retrieved contexts."""
+    """Run each question with fresh memory and retain full retrieved contexts."""
     samples: list[dict[str, Any]] = []
-
     for index, row in enumerate(rows, start=1):
-        logger.info("Running benchmark question %d/%d", index, len(rows))
-
-        # A new chain means a new ConversationBufferMemory for every test case.
-        vectorstore = retrieval_service._load_vectorstore(row["file_hash"])
-        chain = retrieval_service._create_chain(vectorstore)
-        response = chain.invoke({"question": row["question"]})
-
-        source_documents = response.get("source_documents") or []
-        contexts = [
-            document.page_content
-            for document in source_documents
-            if getattr(document, "page_content", "").strip()
-        ]
-
-        if not contexts:
-            logger.warning(
-                "No contexts retrieved for benchmark question %d (file_hash=%s)",
-                index,
-                row["file_hash"],
-            )
-
+        logger.info("Running RAG benchmark sample %d/%d", index, len(rows))
+        output = retrieval_service.ask_for_evaluation(
+            file_hash=row["file_hash"], query=row["question"]
+        )
         samples.append(
             {
                 "user_input": row["question"],
-                "retrieved_contexts": contexts,
-                "response": response.get("answer", ""),
+                "response": output["answer"],
+                "retrieved_contexts": output["contexts"],
                 "reference": row["reference"],
+                "file_hash": row["file_hash"],
+                "sources": [source.model_dump() for source in output["sources"]],
             }
         )
-
     return samples
 
 
-def run_evaluation(
-    dataset_path: Path,
-    output_dir: Path,
-    settings: Settings | None = None,
-) -> Path:
-    """Run RAGAS and write timestamped CSV and JSON reports.
+def _build_judge(settings: Settings):
+    """Use the configured Groq model through its OpenAI-compatible API."""
+    if not settings.GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY is required to run RAGAS evaluation.")
+    client = AsyncOpenAI(
+        api_key=settings.GROQ_API_KEY,
+        base_url="https://api.groq.com/openai/v1",
+        timeout=90.0,
+        max_retries=2,
+    )
+    return llm_factory(
+        model=settings.GROQ_MODEL,
+        provider="openai",
+        client=client,
+    )
 
-    Uses the configured Groq model as the initial judge and the same embedding
-    model used by DocMind. LLM-as-a-judge scores are estimates and should be
-    calibrated against manually reviewed examples.
-    """
+
+def _score_sample(sample: dict[str, Any], metrics: dict[str, Any]) -> dict[str, Any]:
+    """Score one sample and retain metric-specific failures for diagnosis."""
+    scores: dict[str, Any] = {}
+    metric_inputs = {
+        "user_input": sample["user_input"],
+        "response": sample["response"],
+        "retrieved_contexts": sample["retrieved_contexts"],
+        "reference": sample["reference"],
+    }
+    for name, metric in metrics.items():
+        try:
+            result = metric.score(**metric_inputs)
+            scores[name] = float(result.value)
+        except Exception as exc:  # keep other metric results for this sample
+            logger.exception("Metric %s failed for question: %s", name, sample["user_input"])
+            scores[name] = None
+            scores[f"{name}_error"] = f"{type(exc).__name__}: {exc}"
+    return scores
+
+
+def run_evaluation(
+    dataset_path: Path, output_dir: Path, settings: Settings | None = None
+) -> Path:
+    """Run four core RAGAS metrics and write timestamped JSON and CSV reports."""
     settings = settings or Settings()
     output_dir.mkdir(parents=True, exist_ok=True)
 
     embedding_service = EmbeddingService(settings)
     llm_service = LLMService(settings)
     retrieval_service = RetrievalService(settings, embedding_service, llm_service)
-
     rows = load_dataset(dataset_path)
-    samples = build_evaluation_samples(rows, retrieval_service)
+    samples = collect_samples(rows, retrieval_service)
 
-    ragas_dataset = Dataset.from_list(samples)
-    evaluator_llm = LangchainLLMWrapper(llm_service.get_chat_model())
-    evaluator_embeddings = LangchainEmbeddingsWrapper(
-        embedding_service.get_embeddings()
-    )
+    judge = _build_judge(settings)
+    # Use the same embedding model as retrieval, but RAGAS native provider API.
+    judge_embeddings = HuggingFaceEmbeddings(model=settings.EMBEDDING_MODEL)
+    metrics = {
+        "faithfulness": Faithfulness(llm=judge),
+        "answer_relevancy": AnswerRelevancy(llm=judge, embeddings=judge_embeddings),
+        "context_precision": ContextPrecision(llm=judge),
+        "context_recall": ContextRecall(llm=judge),
+    }
 
-    result = evaluate(
-        dataset=ragas_dataset,
-        metrics=[faithfulness, answer_relevancy, context_precision, context_recall],
-        llm=evaluator_llm,
-        embeddings=evaluator_embeddings,
-    )
+    results: list[dict[str, Any]] = []
+    for index, sample in enumerate(samples, start=1):
+        logger.info("Scoring RAGAS metrics for sample %d/%d", index, len(samples))
+        results.append({**sample, "scores": _score_sample(sample, metrics)})
 
-    report = result.to_pandas()
-    from datetime import datetime, timezone
+    aggregates: dict[str, float | None] = {}
+    for name in metrics:
+        values = [
+            row["scores"].get(name)
+            for row in results
+            if row["scores"].get(name) is not None
+        ]
+        aggregates[name] = mean(values) if values else None
 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    csv_path = output_dir / f"ragas-{run_id}.csv"
+    report = {
+        "run_id": run_id,
+        "ragas_version": "0.4.4",
+        "judge_model": settings.GROQ_MODEL,
+        "embedding_model": settings.EMBEDDING_MODEL,
+        "sample_count": len(results),
+        "aggregate_scores": aggregates,
+        "results": results,
+    }
     json_path = output_dir / f"ragas-{run_id}.json"
+    csv_path = output_dir / f"ragas-{run_id}.csv"
+    json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    report.to_csv(csv_path, index=False)
-    json_path.write_text(
-        report.to_json(orient="records", indent=2), encoding="utf-8"
-    )
+    import csv
+    metric_names = list(metrics)
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=["user_input", "response", *metric_names]
+        )
+        writer.writeheader()
+        for row in results:
+            writer.writerow({
+                "user_input": row["user_input"],
+                "response": row["response"],
+                **{name: row["scores"].get(name) for name in metric_names},
+            })
 
-    logger.info("RAGAS report saved: %s", csv_path)
-    logger.info("RAGAS report saved: %s", json_path)
+    logger.info("RAGAS reports written to %s and %s", json_path, csv_path)
     return json_path
