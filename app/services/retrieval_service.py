@@ -121,3 +121,24 @@ Answer:"""
                 response.get("source_documents", [])
             ),
         }
+
+    def ask_for_evaluation(self, file_hash: str, query: str) -> dict:
+        """Run an isolated query and return complete retrieved contexts.
+
+        A new chain creates fresh ConversationBufferMemory for each benchmark
+        row, preventing chat history from leaking between evaluation questions.
+        The normal user-facing ask path and response schema remain unchanged.
+        """
+        vectorstore = self._load_vectorstore(file_hash)
+        chain = self._create_chain(vectorstore)
+        response = chain.invoke({"question": query})
+        source_documents = response.get("source_documents", [])
+        return {
+            "answer": response.get("answer", ""),
+            "contexts": [
+                document.page_content
+                for document in source_documents
+                if getattr(document, "page_content", "").strip()
+            ],
+            "sources": self._extract_sources(source_documents),
+        }
