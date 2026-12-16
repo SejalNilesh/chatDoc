@@ -43,6 +43,7 @@ class LLMService:
                 max_tokens=1024,
             )
         return self._evaluation_model
+
     def get_summary_model(self) -> ChatGroq:
         self._ensure_api_key()
         if self._summary_model is None:
