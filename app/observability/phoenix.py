@@ -1,39 +1,32 @@
-"""Opt-in Arize Phoenix tracing for LangChain calls."""
-
+"""Opt-in Arize Phoenix tracing for DocMind LangChain calls."""
 from __future__ import annotations
-
 import logging
 import os
 
 logger = logging.getLogger(__name__)
-
+_TRACER_PROVIDER = None
 
 def configure_phoenix() -> None:
-    """Register Phoenix tracing when PHOENIX_ENABLED is truthy.
+    """Register Phoenix tracing only when PHOENIX_ENABLED is truthy.
 
-    For Phoenix Cloud, set PHOENIX_COLLECTOR_ENDPOINT and
-    PHOENIX_CLIENT_HEADERS (for example: api_key=<your-key>) in the runtime.
-    For a self-hosted collector, point PHOENIX_COLLECTOR_ENDPOINT at its OTLP
-    HTTP endpoint. This function does nothing when tracing is disabled.
+    Configure PHOENIX_COLLECTOR_ENDPOINT and, for Phoenix Cloud, PHOENIX_API_KEY.
+    Batch export keeps span delivery off the synchronous request path.
     """
-    enabled = os.getenv("PHOENIX_ENABLED", "false").strip().lower() in {
-        "1", "true", "yes", "on"
-    }
-    if not enabled:
+    global _TRACER_PROVIDER
+    enabled = os.getenv("PHOENIX_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    if not enabled or _TRACER_PROVIDER is not None:
         return
-
     endpoint = os.getenv("PHOENIX_COLLECTOR_ENDPOINT", "").strip()
     if not endpoint:
-        raise RuntimeError(
-            "PHOENIX_ENABLED is true but PHOENIX_COLLECTOR_ENDPOINT is missing."
-        )
-
-    from phoenix.otel import register
-    from openinference.instrumentation.langchain import LangChainInstrumentor
-
-    tracer_provider = register(
+        raise RuntimeError("PHOENIX_ENABLED=true requires PHOENIX_COLLECTOR_ENDPOINT.")
+    try:
+        from phoenix.otel import register
+    except ImportError as exc:
+        raise RuntimeError("Phoenix is enabled but dependencies are missing. Install requirements-observability.txt.") from exc
+    _TRACER_PROVIDER = register(
         endpoint=endpoint,
         project_name=os.getenv("PHOENIX_PROJECT_NAME", "docmind"),
+        auto_instrument=True,
+        batch=True,
     )
-    LangChainInstrumentor().instrument(tracer_provider=tracer_provider)
-    logger.info("Phoenix LangChain tracing enabled for project %s", os.getenv("PHOENIX_PROJECT_NAME", "docmind"))
+    logger.info("Phoenix tracing enabled for project %s", os.getenv("PHOENIX_PROJECT_NAME", "docmind"))
