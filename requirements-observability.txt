@@ -1,0 +1,4 @@
+# Optional tracing dependencies; not required for normal inference.
+-r requirements.txt
+arize-phoenix-otel
+openinference-instrumentation-langchain

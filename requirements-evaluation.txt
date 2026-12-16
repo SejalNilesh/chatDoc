@@ -1,0 +1,4 @@
+# Offline evaluation dependencies. Kept separate from the public runtime.
+-r requirements.txt
+ragas==0.3.9
+datasets>=3.0,<4.0

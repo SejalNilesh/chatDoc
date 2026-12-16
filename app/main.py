@@ -8,9 +8,11 @@ from app.api.routes.health import router as health_router
 from app.api.routes.query import router as query_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
+from app.observability.phoenix import configure_phoenix
 
 load_dotenv()
 configure_logging()
+configure_phoenix()
 settings = get_settings()
 
 app = FastAPI(
